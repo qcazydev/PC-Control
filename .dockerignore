@@ -1,0 +1,6 @@
+.env*
+*.db*
+*.key
+__pycache__/
+build/
+dist/

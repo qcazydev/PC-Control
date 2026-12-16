@@ -1,0 +1,279 @@
+import base64
+import asyncio, hashlib, hmac, io, json, os, secrets, sqlite3, time, zipfile
+from pathlib import Path
+from urllib.parse import parse_qsl
+from aiohttp import web, ClientSession, FormData
+
+def secret(name):
+    path=os.getenv(name+'_FILE')
+    value=Path(path).read_text().strip() if path else os.getenv(name,'').strip()
+    if not value:
+        raise RuntimeError('Задай '+name+' или '+name+'_FILE')
+    return value
+
+TOKEN = secret('BOT_TOKEN')
+OWNER = int(secret('OWNER_ID'))
+if OWNER<=0:
+    raise ValueError('Нужен ID личного аккаунта')
+URL = secret('PUBLIC_URL').rstrip('/')
+if not URL.startswith('https://'):
+    raise ValueError('PUBLIC_URL must use HTTPS')
+db = sqlite3.connect(os.getenv('DB_PATH', 'control.db'), isolation_level=None)
+db.row_factory = sqlite3.Row
+db.executescript("""
+CREATE TABLE IF NOT EXISTS pcs(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, key TEXT UNIQUE, seen REAL DEFAULT 0, models TEXT DEFAULT '[]', model TEXT DEFAULT '', active INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS log(id INTEGER PRIMARY KEY, pc INTEGER, role TEXT, content TEXT);
+CREATE TABLE IF NOT EXISTS codes(key TEXT PRIMARY KEY, expires REAL);
+CREATE TABLE IF NOT EXISTS updates(id INTEGER PRIMARY KEY);
+""")
+sql = db.execute
+pending = {}
+metrics = {}
+digest = lambda x: hashlib.sha256(x.encode()).hexdigest()
+
+def authorize(raw):
+    data = dict(parse_qsl(raw, keep_blank_values=True))
+    signature = data.pop('hash','')
+    key = hmac.digest(b'WebAppData', TOKEN.encode(), 'sha256')
+    body = '\n'.join(f'{k}={v}' for k,v in sorted(data.items()))
+    if not hmac.compare_digest(signature, hmac.digest(key,body.encode(),'sha256').hex()):
+        raise web.HTTPForbidden()
+    if not -30 <= time.time()-int(data['auth_date']) <= 3600 or json.loads(data['user'])['id'] != OWNER:
+        raise web.HTTPForbidden()
+
+def issue():
+    code = secrets.token_hex(8)
+    sql('DELETE FROM codes')
+    sql('INSERT INTO codes VALUES(?,?)',(digest(code), time.time()+600))
+    return code
+
+def pair(code,name):
+    name = ' '.join(name.split())[:40]
+    if not name or not sql('DELETE FROM codes WHERE key=? AND expires>?',(digest(code),time.time())).rowcount:
+        raise web.HTTPForbidden()
+    token = secrets.token_urlsafe(32)
+    sql('INSERT INTO pcs(name,key,active) VALUES(?,?,NOT EXISTS(SELECT 1 FROM pcs WHERE active))',(name,digest(token)))
+    return token
+
+def getpc(i=None):
+    p = sql('SELECT * FROM pcs WHERE active' if i is None else 'SELECT * FROM pcs WHERE id=?', () if i is None else (i,)).fetchone()
+    if not p:
+        raise ValueError('Сначала добавь или выбери ПК')
+    return p
+
+def history(i):
+    return [dict(r) for r in sql('SELECT role,content FROM log WHERE pc=? ORDER BY id DESC LIMIT 30',(i,))][::-1]
+
+def expire():
+    for i,j in list(pending.items()):
+        if time.time()>j['until']:
+            pending.pop(i)
+
+def action(op,i,value=''):
+    expire()
+    p = getpc(i)
+    if op=='select':
+        sql('UPDATE pcs SET active=(id=?)',(i,))
+    elif op=='remove':
+        pending.pop(i,None)
+        metrics.pop(i,None)
+        sql('DELETE FROM log WHERE pc=?',(i,))
+        sql('DELETE FROM pcs WHERE id=?',(i,))
+        if p['active']:
+            sql('UPDATE pcs SET active=1 WHERE id=(SELECT min(id) FROM pcs)')
+    elif i in pending:
+        raise ValueError('Дождись ответа модели')
+    elif op=='start_lm':
+        if time.time()-p['seen']>20 or not metrics.get(i,{}).get('allowed'):
+            raise ValueError('Разреши запуск LM Studio в окне на ПК')
+        pending[i]=dict(id=secrets.token_hex(12),kind='start_lm',model='LM Studio',until=time.time()+180,sent=False)
+    elif op=='clear':
+        sql('DELETE FROM log WHERE pc=?',(i,))
+    elif op=='model' and value in json.loads(p['models']):
+        sql('UPDATE pcs SET model=? WHERE id=?',(value,i))
+    elif op=='ask':
+        if time.time()-p['seen']>20 or not p['model']:
+            raise ValueError('Проверь подключение ПК и модель в LM Studio')
+        if not 0<len(value.strip())<=4000:
+            raise ValueError('Введи от 1 до 4000 символов')
+        messages = [m for m in history(i) if m['role']!='error'][-10:]+[dict(role='user',content=value)]
+        pending[i]=dict(id=secrets.token_hex(12),messages=messages,model=p['model'],until=time.time()+180,sent=False)
+    else:
+        raise ValueError('Проверь выбранную модель')
+
+async def telegram(method, data):
+    async with session.post(f'https://api.telegram.org/bot{TOKEN}/{method}',data=data,timeout=45) as r:
+        out = await r.json()
+        if not out.get('ok'):
+            raise RuntimeError(out.get('description'))
+        return out['result']
+
+async def send(msg,**extra):
+    for start in range(0,len(msg),3500):
+        await telegram('sendMessage',dict(chat_id=str(OWNER),text=msg[start:start+3500],**extra))
+
+async def add():
+    blob=io.BytesIO()
+    with zipfile.ZipFile(blob,'w',zipfile.ZIP_DEFLATED) as z:
+        z.write('PC-Control.exe' if Path('PC-Control.exe').exists() else 'PC-Control.pyw')
+        z.writestr('server.txt',URL)
+        z.write('Windows.txt')
+    form=FormData()
+    form.add_field('chat_id',str(OWNER))
+    form.add_field('document',blob.getvalue(),filename='PC-Control.zip')
+    await telegram('sendDocument',form)
+    await send('Распакуй архив на своём ПК и открой PC-Control. Код действует 10 минут, предыдущий отменён. Никому его не пересылай.')
+    await send(issue())
+
+async def voice(m,p):
+    i=p['id']
+    v=m['voice']
+    if not metrics.get(i,{}).get('voice'):
+        raise ValueError('Включи распознавание в приложении ПК')
+    if v.get('duration',0)>60 or v.get('file_size',0)>1500000:
+        raise ValueError('Максимум 60 секунд и 1,5 МБ')
+    info=await telegram('getFile',dict(file_id=v['file_id']))
+    async with session.get(f"https://api.telegram.org/file/bot{TOKEN}/{info['file_path']}",timeout=15) as r:
+        if r.status!=200:
+            raise ValueError('Не удалось получить запись')
+        buf=bytearray()
+        async for part in r.content.iter_chunked(65536):
+            buf.extend(part)
+            if len(buf)>1500000:
+                raise ValueError('Запись слишком большая')
+    action('ask',i,'[Голосовое сообщение]')
+    pending[i]['audio']=base64.b64encode(buf).decode()
+    await send('Распознавание · '+p['name'])
+
+async def bot(m):
+    t=m.get('text','').strip()
+    if t in ('/add','＋ Добавить ПК'):
+        return await add()
+    if t in ('/start','/pcs','Мои ПК'):
+        rows=[[dict(text='Панель PC Control',web_app=dict(url=URL))],
+              [dict(text='＋ Добавить ПК'),dict(text='Мои ПК')],
+              [dict(text='Нагрузка'),dict(text='Запустить LM Studio')],
+              [dict(text='Модели'),dict(text='История')]]
+        lines=['PC Control · выбери компьютер']
+        for p in sql('SELECT * FROM pcs'):
+            lines.append(('✓ ' if p['active'] else '')+p['name']+' /pc_'+str(p['id']))
+        return await send('\n'.join(lines)+'\n/history — история выбранного ПК',reply_markup=json.dumps(dict(keyboard=rows,resize_keyboard=True)))
+    if t.startswith('/pc_') and t[4:].isdigit() and len(t)<14:
+        action('select',int(t[4:]))
+        return await send('Выбран '+getpc()['name'])
+    p=getpc()
+    i=p['id']
+    if 'voice' in m:
+        return await voice(m,p)
+    if t in ('Нагрузка','/status'):
+        state='в сети' if time.time()-p['seen']<20 else 'нет связи'
+        return await send(f"{p['name']} · {state}\n"+metrics.get(i,{}).get('stats','Нет показателей'))
+    if t in ('Запустить LM Studio','/lm'):
+        action('start_lm',i)
+        return await send('Запускаю сервер LM Studio · '+p['name'])
+    models=json.loads(p['models'])
+    if t in ('Модели','/models'):
+        return await send('\n'.join(f'/model_{n} · {name}' for n,name in enumerate(models,1)) or 'Нет моделей. Проверь /lm')
+    if t.startswith('/model_') and t[7:].isdigit() and len(t)<12 and 1<=int(t[7:])<=len(models):
+        model=models[int(t[7:])-1]
+        action('model',i,model)
+        return await send('Выбрана модель '+model)
+    if t in ('История','/history'):
+        return await send('\n\n'.join(r['role']+' · '+r['content'] for r in history(p['id'])) or 'История пуста')
+    if not t or t.startswith('/'):
+        return await send('Пока поддерживается текст. /pcs — меню')
+    action('ask',p['id'],t)
+    await send('Запрос отправлен · '+p['name'])
+
+async def polling():
+    offset=sql('SELECT coalesce(max(id)+1,0) FROM updates').fetchone()[0]
+    while True:
+        try:
+            for u in await telegram('getUpdates',dict(offset=str(offset),timeout='25')):
+                offset=u['update_id']+1
+                sql('INSERT OR REPLACE INTO updates VALUES(?)',(offset-1,))
+                sql('DELETE FROM updates WHERE id<?',(offset-1,))
+                m=u.get('message',{})
+                if m.get('chat',{}).get('id')==OWNER and m.get('from',{}).get('id')==OWNER and m['chat']['type']=='private':
+                    try:
+                        await bot(m)
+                    except ValueError as e:
+                        await send(str(e))
+        except Exception as e:
+            print('Telegram error',type(e).__name__,flush=True)
+            await asyncio.sleep(4)
+
+async def api(req):
+    d=await req.json()
+    op=d['op']
+    expire()
+    if op=='pair':
+        return web.json_response(dict(token=pair(d['code'],d['name'])))
+    if op=='sync':
+        p=sql('SELECT * FROM pcs WHERE key=?',(digest(req.headers.get('X-Key','')),)).fetchone()
+        if not p:
+            raise web.HTTPForbidden()
+        i=p['id']
+        models=[s for s in d['models'][:100] if isinstance(s,str) and 0<len(s)<256]
+        model=p['model'] if p['model'] in models else (models[0] if models else '')
+        sql('UPDATE pcs SET seen=?,models=?,model=? WHERE id=?',(time.time(),json.dumps(models),model,i))
+        metrics[i]=dict(stats=str(d.get('stats',''))[:300],allowed=d.get('allowed') is True,voice=d.get('voice') is True)
+        j=pending.get(i)
+        if j and d.get('reply')==j['id'] and j['sent']:
+            pending.pop(i)
+            answer=d['text'][:16000] or 'Пустой ответ'
+            if j.get('kind')=='start_lm':
+                pass
+            elif not d.get('error'):
+                if 'audio' in j:
+                    j['messages'][-1]['content']=str(d.get('transcript',''))[:4000]
+                sql('INSERT INTO log(pc,role,content) VALUES(?,?,?),(?,?,?)',(i,'user',j['messages'][-1]['content'],i,'assistant',answer))
+            else:
+                sql('INSERT INTO log(pc,role,content) VALUES(?,?,?)',(i,'error',answer))
+            try:
+                await send(f"{p['name']} · {j['model']}\n{answer}")
+            except Exception:
+                print('Ответ доступен в панели')
+        elif j and not j['sent']:
+            j['sent']=True
+            return web.json_response(j)
+        return web.json_response({})
+    authorize(req.headers.get('X-TG',''))
+    try:
+        if op=='add':
+            await add()
+        elif op!='state':
+            action(op,d['pc'],d.get('value',''))
+    except ValueError as e:
+        return web.json_response(dict(error=str(e)),status=409)
+    pcs=[dict(r) for r in sql('SELECT id,name,active,models,model,seen FROM pcs')]
+    for p in pcs:
+        p.update(**metrics.get(p['id'],{}),models=json.loads(p['models']),online=time.time()-p['seen']<20,busy=p['id'] in pending)
+    current=next((p['id'] for p in pcs if p['active']),0)
+    return web.json_response(dict(pcs=pcs,history=history(current)))
+
+async def life(app):
+    global session
+    async with ClientSession() as session:
+        try:
+            identity=await telegram('getMe',{})
+            hook=await telegram('getWebhookInfo',{})
+        except Exception:
+            raise RuntimeError('Проверь BOT_TOKEN и доступ к Telegram API') from None
+        print('Telegram connected @'+identity['username'],flush=True)
+        if hook.get('url'):
+            raise RuntimeError('Отключи webhook для запуска long polling')
+        task=asyncio.create_task(polling())
+        yield
+        task.cancel()
+        await asyncio.gather(task,return_exceptions=True)
+
+async def index(req):
+    return web.FileResponse('index.html')
+
+if __name__=='__main__':
+    app=web.Application()
+    app.cleanup_ctx.append(life)
+    app.router.add_get('/',index)
+    app.router.add_post('/api',api)
+    web.run_app(app,access_log=None,port=int(os.getenv('PORT','8080')))
