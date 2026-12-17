@@ -83,6 +83,10 @@ def action(op,i,value=''):
             sql('UPDATE pcs SET active=1 WHERE id=(SELECT min(id) FROM pcs)')
     elif i in pending:
         raise ValueError('Дождись ответа модели')
+    elif op=='screen':
+        if time.time()-p['seen']>20 or not metrics.get(i,{}).get('screen'):
+            raise ValueError('Подключи ПК и разреши снимки экрана в его окне')
+        pending[i]=dict(id=secrets.token_hex(12),kind='screen',model='Экран',until=time.time()+60,sent=False)
     elif op=='start_lm':
         if time.time()-p['seen']>20 or not metrics.get(i,{}).get('allowed'):
             raise ValueError('Разреши запуск LM Studio в окне на ПК')
@@ -153,7 +157,7 @@ async def bot(m):
         rows=[[dict(text='Панель PC Control',web_app=dict(url=URL))],
               [dict(text='＋ Добавить ПК'),dict(text='Мои ПК')],
               [dict(text='Нагрузка'),dict(text='Запустить LM Studio')],
-              [dict(text='Модели'),dict(text='История')]]
+              [dict(text='Модели'),dict(text='История')], [dict(text='Экран ПК')]]
         lines=['PC Control · выбери компьютер']
         for p in sql('SELECT * FROM pcs'):
             lines.append(('✓ ' if p['active'] else '')+p['name']+' /pc_'+str(p['id']))
@@ -163,6 +167,9 @@ async def bot(m):
         return await send('Выбран '+getpc()['name'])
     p=getpc()
     i=p['id']
+    if t in ('Экран ПК','/screen'):
+        action('screen',i)
+        return await send('Запрашиваю снимок · '+p['name'])
     if 'voice' in m:
         return await voice(m,p)
     if t in ('Нагрузка','/status'):
@@ -217,9 +224,26 @@ async def api(req):
         models=[s for s in d['models'][:100] if isinstance(s,str) and 0<len(s)<256]
         model=p['model'] if p['model'] in models else (models[0] if models else '')
         sql('UPDATE pcs SET seen=?,models=?,model=? WHERE id=?',(time.time(),json.dumps(models),model,i))
-        metrics[i]=dict(stats=str(d.get('stats',''))[:300],allowed=d.get('allowed') is True,voice=d.get('voice') is True)
+        metrics[i]=dict(stats=str(d.get('stats',''))[:300],allowed=d.get('allowed') is True,voice=d.get('voice') is True,screen=d.get('screen') is True)
         j=pending.get(i)
         if j and d.get('reply')==j['id'] and j['sent']:
+            if j.get('kind')=='screen':
+                if d.get('error'):
+                    await send(str(d.get('text','Ошибка захвата'))[:1000])
+                else:
+                    try:
+                        image=base64.b64decode(d.get('image',''),validate=True)
+                        if not image.startswith(b'\xff\xd8') or len(image)>650000:
+                            raise ValueError()
+                    except (ValueError,TypeError):
+                        raise web.HTTPBadRequest(text='Invalid image')
+                    form=FormData()
+                    form.add_field('chat_id',str(OWNER))
+                    form.add_field('caption',p['name']+' · снимок экрана')
+                    form.add_field('photo',image,filename='screen.jpg',content_type='image/jpeg')
+                    await telegram('sendPhoto',form)
+                pending.pop(i,None)
+                return web.json_response({})
             pending.pop(i)
             answer=d['text'][:16000] or 'Пустой ответ'
             if j.get('kind')=='start_lm':
