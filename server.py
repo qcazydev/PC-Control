@@ -122,6 +122,7 @@ async def add():
         z.write('PC-Control.exe' if Path('PC-Control.exe').exists() else 'PC-Control.pyw')
         z.writestr('server.txt',URL)
         z.write('Windows.txt')
+        z.write('Start-PC-Control.cmd')
     form=FormData()
     form.add_field('chat_id',str(OWNER))
     form.add_field('document',blob.getvalue(),filename='PC-Control.zip')
