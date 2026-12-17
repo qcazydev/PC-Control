@@ -18,7 +18,32 @@ if OWNER<=0:
 URL = secret('PUBLIC_URL').rstrip('/')
 if not URL.startswith('https://'):
     raise ValueError('PUBLIC_URL must use HTTPS')
-db = sqlite3.connect(os.getenv('DB_PATH', 'control.db'), isolation_level=None)
+def open_database():
+    path = os.getenv('DB_PATH')
+    if not path:
+        directory = Path(os.getenv('DATA_DIR') or '.')
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / 'control.db'
+        if not target.exists():
+            for old in (Path('/data/control.db'), Path('control.db')):
+                if old.is_file() and old.resolve() != target.resolve():
+                    temporary = target.with_suffix('.migrating')
+                    source = sqlite3.connect(old.resolve().as_uri() + '?mode=ro', uri=True)
+                    copy = sqlite3.connect(temporary)
+                    try:
+                        source.backup(copy)
+                        if copy.execute('PRAGMA quick_check').fetchone()[0] != 'ok':
+                            raise RuntimeError('Ошибка проверки копии SQLite')
+                    finally:
+                        copy.close()
+                        source.close()
+                    temporary.replace(target)
+                    break
+        path = str(target)
+    print('SQLite:', path, flush=True)
+    return sqlite3.connect(path, isolation_level=None)
+
+db = open_database()
 db.row_factory = sqlite3.Row
 db.executescript("""
 CREATE TABLE IF NOT EXISTS pcs(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, key TEXT UNIQUE, seen REAL DEFAULT 0, models TEXT DEFAULT '[]', model TEXT DEFAULT '', active INTEGER DEFAULT 0);
