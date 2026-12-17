@@ -80,3 +80,40 @@ class Test(unittest.IsolatedAsyncioTestCase):
         with patch.object(s,'send',AsyncMock()):
             await self.sync(key,reply=j['id'],text='hello',transcript='привет')
         self.assertEqual(s.history(i)[0]['content'],'привет')
+
+    async def test_chat_switch(self):
+        key=s.pair(s.issue(),'PC')
+        i=s.getpc()['id']
+        s.sql("INSERT INTO log(pc,role,content) VALUES(?,'user','legacy')",(i,))
+        await self.sync(key)
+        base=s.selected(i)
+        self.assertEqual(s.history(i)[0]['content'],'legacy')
+        s.action('new',i,'Second')
+        other=s.selected(i)
+        self.assertFalse(s.history(i))
+        s.sql('UPDATE pcs SET models=? WHERE id=?',('["qwen","other"]',i))
+        s.action('model',i,'other')
+        s.action('switch',i,base)
+        self.assertEqual(s.getpc()['model'],'qwen')
+        s.action('switch',i,other)
+        self.assertEqual(s.getpc()['model'],'other')
+        s.action('delete_chat',i,other)
+        self.assertEqual(s.selected(i),base)
+        self.assertEqual(s.history(i)[0]['content'],'legacy')
+
+    async def test_reply_context(self):
+        key=s.pair(s.issue(),'Model')
+        await self.sync(key)
+        i=s.getpc()['id']
+        s.action('style',i,'коротко')
+        s.action('ask',i,'question')
+        job=await (await self.sync(key)).json()
+        self.assertIn('коротко',job['messages'][0]['content'])
+        with self.assertRaises(ValueError):
+            s.action('new',i,'other')
+        with patch.object(s,'send',AsyncMock()):
+            await self.sync(key,reply=job['id'],text='answer')
+        s.action('star',i,s.history(i)[0]['id'])
+        self.assertTrue(s.history(i)[0]['star'])
+        s.action('retry',i)
+        self.assertEqual(s.pending[i]['messages'],job['messages'])

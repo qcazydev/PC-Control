@@ -4,21 +4,78 @@
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 <style>
 *{box-sizing:border-box}body{margin:auto;max-width:680px;background:#101114;color:#f6f6fb;font:15px/1.5 system-ui;padding:20px}header,.row,form{display:flex;align-items:center;gap:10px}header{font-weight:700;font-size:21px;margin-bottom:28px;letter-spacing:-.7px}svg{color:#aeabff}button,select,textarea{font:inherit;background:#24262d;color:inherit;border:0;border-radius:12px;padding:11px;cursor:pointer;min-width:0}button:active{opacity:.7}header button{margin-left:auto;font-size:14px;color:#bfbdff}select,textarea{flex:1;width:100%}small,#note{color:#aaaebd}#note{margin:12px 0;color:#ffbb98}label{display:block;color:#a6a8b7;font-size:12px;letter-spacing:1.6px;margin:18px 0 7px}.ok{color:#6be0b8}#log{padding:10px 0;min-height:28vh}article{white-space:pre-wrap;overflow-wrap:any;margin:15px 0}article.user{background:#302e4d;border-radius:17px 17px 4px 17px;padding:12px 16px;margin-left:auto;width:fit-content;max-width:88%}article.assistant:before{content:'LM Studio';display:block;color:#b1adff;font-weight:600;margin-bottom:5px}form{position:sticky;bottom:0;background:#101114;padding:12px 0}textarea{resize:vertical;cursor:text}form button,#first{background:#b4afff;color:#151334;font-weight:bold}footer button{font-size:13px;color:#bbbcc9;background:none}h2{font-size:28px;letter-spacing:-1px;line-height:1.2}#empty{padding:5vh 0}p{color:#afb1bd}button:disabled{opacity:.45}
+
+details{margin:14px 0;border-block:1px solid #30313a;padding:14px 0}
+summary{cursor:pointer;color:#bbb9ff}
+canvas{width:100%;height:100px;display:block;margin:10px 0}
+.tools button,article button{font-size:13px;padding:7px 10px;margin:5px 5px 0 0}
+article button{background:transparent;color:#c3bfff}
+#stats{font-size:14px;color:#d9dce6}
+#new{color:#141322;background:#b4afff}
+#model{margin-bottom:14px}
+#save{margin-top:10px}
+#delete,#remove{color:#ffa799}
+#pin{background:#24262d;color:white;padding:12px;border-radius:10px;width:55%}
 </style>
 <header><svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="2" y="4" width="28" height="20" rx="5"/><path d="M7 15h4l3-6 4 10 3-6h4M16 24v4M9 28h14"/></svg>PC Control<button id="add">＋ Добавить ПК</button></header>
 <div id="note" role="alert"></div>
-<p>Снимок экрана выбранного ПК можно запросить в чате командой /screen. Разрешение включается в окне PC Control на компьютере.</p>
+<div hidden id="unlock"><input type="password" id="pin" placeholder="PIN панели"><button id="enter">Войти</button></div>
 <section id="empty" hidden><h2>Подключи свой компьютер</h2><p>Бот пришлёт приложение для Windows и одноразовый код. Открой приложение на ПК и подтверди подключение.</p><button id="first">Получить приложение</button></section>
 <main hidden id="panel"><label for="pc">КОМПЬЮТЕР</label><div class="row"><select id="pc"></select><small id="live"></small></div>
-<p id="stats"></p><button id="lm" hidden>Запустить сервер LM Studio</button>
+<p id="stats"></p><details><summary>Мониторинг и настройки</summary>
+<canvas id="graph" width="600" height="160"></canvas>
+<small style="color:#76eac8">CPU</small> · <small style="color:#b4afff">RAM</small> · <small id="count"></small>
+<label><input type="checkbox" id="alerts"> Связь и высокая нагрузка</label>
+<label for="days">Удалять сообщения, кроме избранных</label>
+<select id="days"><option value="0">Хранить всегда</option><option value="7">Через 7 дней</option><option value="30">Через 30 дней</option><option value="90">Через 90 дней</option></select>
+<button id="save">Сохранить для этого ПК</button> <small id="saved"></small>
+</details><button id="lm" hidden>Запустить сервер LM Studio</button>
+<label for="chat">ЧАТ</label>
+<div class="row"><select id="chat"></select><button id="new">＋ Чат</button></div>
+<footer><button id="style">Стиль ответа</button><button id="rename">Переименовать</button><button id="delete">Удалить чат</button></footer>
 <label for="model">МОДЕЛЬ LM STUDIO</label><select id="model"></select>
-<div id="log"></div><small id="hint"></small>
+<div class="tools"><button id="retry">Повторить запрос</button><button id="stars">☆ Избранное</button><button id="export">Экспорт в Telegram</button></div>
+<button id="more" hidden>Показать предыдущие сообщения</button><div id="log"></div><small id="hint"></small>
 <form><textarea rows="2" maxlength="4000" placeholder="Напиши сообщение…" required></textarea><button aria-label="Отправить">↑</button></form>
 <footer><button id="clear">Очистить чат</button><button id="remove">Отвязать ПК</button></footer></main>
 <script>
 const tg=window.Telegram?.WebApp, $=s=>document.querySelector(s)
 tg?.ready();tg?.expand()
-let current,locked=false,last=''
+let current,chat,limit=30,locked=false,last=''
+const headers={'Content-Type':'application/json','X-TG':tg?.initData||''}
+let favorites=false,needsPin=false
+function graph(points){
+ const ctx=$('#graph').getContext('2d')
+ ctx.clearRect(0,0,600,160)
+ ctx.strokeStyle='#34343f'
+ ctx.lineWidth=1
+ for(let y=5;y<=155;y+=50){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(600,y);ctx.stroke()}
+ if(!points.length){ctx.fillStyle='#ccc';ctx.font='20px system-ui';ctx.fillText('Ожидаем данные ПК',10,85);return}
+ ;['#76eac8','#b4afff'].forEach((color,index)=>{
+  ctx.strokeStyle=color;ctx.lineWidth=3;ctx.beginPath()
+  points.forEach((point,n)=>ctx.lineTo(n*599/Math.max(1,points.length-1),155-point[index]*1.5))
+  ctx.stroke()
+ })
+}
+function renderMessage(m){
+ const a=document.createElement('article')
+ a.className=m.role
+ a.textContent=m.content
+ if(m.id){
+  const actions=document.createElement('div')
+  const star=document.createElement('button')
+  star.textContent=m.star?'★ Убрать':'☆ Сохранить'
+  star.onclick=()=>call('star',m.id)
+  const copy=document.createElement('button')
+  copy.textContent='Копировать'
+  copy.onclick=async()=>{
+   try{await navigator.clipboard.writeText(m.content);copy.textContent='Скопировано'}
+   catch{const range=document.createRange();range.selectNodeContents(a.firstChild);getSelection().removeAllRanges();getSelection().addRange(range);copy.textContent='Выделено'}
+  }
+  actions.append(star,copy);a.append(actions)
+ }
+ return a
+}
 function options(el,items,id){
  const key=JSON.stringify(items)
  if(el.dataset.key!==key){el.replaceChildren(...items.map(([v,t])=>new Option(t,v)));el.dataset.key=key}
@@ -28,41 +85,78 @@ async function call(op='state',value=''){
  if(locked){if(op!=='state')document.getElementById('note').textContent='Подожди завершения запроса и повтори действие.';return}
  locked=true
  try{
- const r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','X-TG':tg?.initData||''},body:JSON.stringify({op,value,pc:op==='select'?Number(value):current})})
+ const r=await fetch('/api',{method:'POST',headers,body:JSON.stringify({op,value,chat,limit,pc:op==='select'?Number(value):current})})
+ if(r.status===401||r.status===429){
+  needsPin=true;$('#panel').hidden=true;$('#unlock').hidden=false
+  throw Error(r.status===429?'Подожди минуту перед повтором':'Введи PIN панели')
+ }
  if(r.status===403)throw Error('Открой панель заново через личный чат с ботом.')
  if(!r.ok)throw Error(r.status===409?(await r.json()).error:'Сервер недоступен. Проверь подключение.')
  const d=await r.json()
+ if(needsPin){needsPin=false;$('#unlock').hidden=true;$('#pin').value='';$('#note').textContent=''}
  if(op!=='state')$('#note').textContent=op==='add'?'Архив и код отправлены в Telegram.':''
  const p=d.pcs.find(x=>x.active)||d.pcs[0]
  $('#empty').hidden=!!p;$('#panel').hidden=!p
  if(!p)return
  if(!p.active){locked=false;return call('select',p.id)}
- if(current!==p.id||op==='ask')$('textarea').value=''
+ if(current!==p.id||op==='prefs'){
+  $('#alerts').checked=!!d.prefs.alerts;$('#days').value=d.prefs.days
+  $('#saved').textContent=op==='prefs'?'Сохранено':''
+ }
+ graph(d.samples)
+ $('#count').textContent=d.answers+' ответов в истории'
+ if(chat!==d.chat){limit=30;favorites=false;last='';$('#stars').textContent='☆ Избранное'}
+ if(favorites)d.history=d.favorites
+ if(op==='export')$('#note').textContent='Файл отправлен в Telegram'
+ if(current!==p.id||chat!==d.chat||op==='ask')$('textarea').value=''
  current=p.id
+ chat=d.chat
+ options($('#chat'),d.chats.map(c=>[c.id,c.title+' · '+c.id]),chat)
+ $('#style').onclick=()=>{
+  const text=prompt('Пожелания к ответам, до 500 символов',d.chats.find(c=>c.id===chat)?.style||'')
+  if(text!==null)call('style',text)
+ }
+ $('#more').hidden=!d.more||favorites
+ if(d.prompt&&!favorites)d.history.push(d.prompt)
  $('#stats').textContent=p.online?p.stats||'':''
  $('#lm').hidden=!p.allowed||!p.online
  $('#lm').disabled=p.busy
  options($('#pc'),d.pcs.map(x=>[x.id,x.name+' · '+x.id]),current)
- options($('#model'),p.models.length?p.models.map(x=>[x,x]):[['','Нет доступных моделей']],p.model)
+ const available=p.models.includes(p.model)
+ const models=p.models.map(x=>[x,x])
+ if(!available)models.unshift([p.model,p.model?p.model+' (недоступна)':'Нет доступных моделей'])
+ options($('#model'),models,p.model)
  $('#live').textContent=p.busy?'Генерация…':p.online?'● В сети':'Нет связи'
  $('#live').className=p.online?'ok':''
  $('#hint').textContent=p.busy?'Ожидаем ответ…':!p.online?'Подключи приложение на ПК':!p.model?'Запусти локальный сервер LM Studio':''
- $('form button').disabled=$('#model').disabled=p.busy||!p.online||!p.model
+ $('#model').disabled=p.busy||!p.online||!p.models.length
+ $('form button').disabled=p.busy||!p.online||!available
  const key=JSON.stringify(d.history)
  if(last!==key){
  last=key
- $('#log').replaceChildren(...d.history.map(m=>{let a=document.createElement('article');a.className=m.role;a.textContent=m.content;return a}))
- if(!d.history.length)$('#log').textContent='Здесь появится переписка с выбранным ПК.'
+ $('#log').replaceChildren(...d.history.map(renderMessage))
+ if(!d.history.length)$('#log').textContent=favorites?'Пока нет избранных сообщений':'Начни диалог с выбранной моделью.'
  }
  }catch(e){$('#note').textContent=e.message}
  finally{locked=false}
 }
+$('#more').onclick=()=>{limit+=30;call()}
+$('#chat').onchange=e=>call('switch',e.target.value)
+$('#new').onclick=()=>{const title=prompt('Название чата');if(title!==null)call('new',title)}
+$('#rename').onclick=()=>{const title=prompt('Новое название');if(title)call('rename',title)}
+$('#delete').onclick=()=>confirm('Удалить выбранный чат и его историю на сервере?')&&call('delete_chat',chat)
 $('#lm').onclick=()=>call('start_lm')
 $('#pc').onchange=e=>call('select',e.target.value)
 $('#model').onchange=e=>call('model',e.target.value)
 $('#first').onclick=$('#add').onclick=()=>call('add')
-$('#clear').onclick=()=>confirm('Стереть историю этого ПК на сервере?')&&call('clear')
+$('#clear').onclick=()=>confirm('Стереть историю этого чата на сервере?')&&call('clear')
 $('#remove').onclick=()=>confirm('Отозвать ключ ПК и удалить его историю?')&&call('remove')
 $('form').onsubmit=e=>{e.preventDefault();call('ask',$('textarea').value)}
-call();setInterval(()=>{if(!document.hidden&&tg?.initData)call()},4000)
+$('#retry').onclick=()=>call('retry')
+$('#export').onclick=()=>call('export')
+$('#stars').onclick=()=>{favorites=!favorites;last='';$('#stars').textContent=favorites?'Все сообщения':'☆ Избранное';call()}
+$('#save').onclick=()=>call('prefs',{days:$('#days').value,alerts:$('#alerts').checked})
+$('#enter').onclick=()=>{headers['X-PIN']=$('#pin').value;call()}
+call()
+setInterval(()=>{if(!document.hidden&&!needsPin&&!locked)call()},4000)
 </script></html>
