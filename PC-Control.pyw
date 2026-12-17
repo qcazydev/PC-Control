@@ -51,7 +51,7 @@ def start_lm():
     except (OSError,subprocess.SubprocessError):
         return 'Проверь состояние LM Studio и версию lms CLI'
 
-def run(code,name,allowed,voice):
+def run(code,name,allowed,voice,screen):
     recognizer=None
     try:
         if code:
@@ -72,7 +72,7 @@ def run(code,name,allowed,voice):
         except Exception:
             models=[]
         try:
-            job=request(url,dict(op='sync',models=models,allowed=allowed,voice=voice,stats=stats(),**reply),token,50)
+            job=request(url,dict(op='sync',models=models,allowed=allowed,voice=voice,screen=screen,stats=stats(),**reply),token,50)
             reply={}
             events.put('Подключено · моделей '+str(len(models)) if models else 'Включи сервер LM Studio на порту 1234 и загрузи модель')
         except HTTPError as e:
@@ -87,6 +87,21 @@ def run(code,name,allowed,voice):
             stop.wait(5)
             continue
         if job and not stop.is_set():
+            if job.get('kind')=='screen':
+                reply=dict(reply=job['id'])
+                try:
+                    if not screen:
+                        raise ValueError()
+                    events.put('Отправка снимка экрана в Telegram')
+                    from PIL import ImageGrab
+                    picture=ImageGrab.grab().convert('RGB')
+                    picture.thumbnail((1600,1000))
+                    buffer=io.BytesIO()
+                    picture.save(buffer,format='JPEG',quality=65)
+                    reply['image']=base64.b64encode(buffer.getvalue()).decode()
+                except Exception:
+                    reply.update(error=True,text='Снимок недоступен. Проверь разрешение, Pillow и открытый сеанс Windows.')
+                continue
             if job.get('kind')=='start_lm':
                 events.put('Запуск LM Studio')
                 reply=dict(reply=job['id'],text=start_lm() if allowed else 'Запуск запрещён на ПК')
@@ -128,10 +143,10 @@ def connect():
     if not code.get().strip() and not keyfile.exists():
         status.set('Введи код из Telegram')
         return
-    if not messagebox.askokcancel('Подключить LM Studio?',f'Сервер {url} получит нагрузку, список моделей и ответы LM Studio. Подключай только свой сервер.'):
+    if not messagebox.askokcancel('Подключить LM Studio?',f'Сервер {url} получит нагрузку, список моделей и ответы LM Studio. Если включены снимки, содержимое экрана будет передаваться в личный чат Telegram. Подключай только свой сервер.'):
         return
     stop.clear()
-    worker=threading.Thread(target=run,args=(code.get().strip(),name.get(),allow.get(),speech.get()),daemon=True)
+    worker=threading.Thread(target=run,args=(code.get().strip(),name.get(),allow.get(),speech.get(),screen.get()),daemon=True)
     worker.start()
     code.delete(0,'end')
     status.set('Подключение…')
@@ -169,8 +184,10 @@ if __name__=='__main__':
     code.pack(pady=6)
     allow=tk.BooleanVar()
     speech=tk.BooleanVar()
+    screen=tk.BooleanVar()
     switches=[ttk.Checkbutton(root,text='Разрешить запуск сервера LM Studio',variable=allow),
-              ttk.Checkbutton(root,text='Голос через faster-whisper (для .pyw)',variable=speech)]
+              ttk.Checkbutton(root,text='Голос через faster-whisper (для .pyw)',variable=speech),
+              ttk.Checkbutton(root,text='Разрешить снимки экрана в Telegram',variable=screen)]
     for switch in switches:
         switch.pack(pady=3)
     button=ttk.Button(root,command=connect)
