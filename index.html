@@ -7,6 +7,14 @@
 </style>
 <header><svg width="32" height="32" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="2" y="4" width="28" height="20" rx="5"/><path d="M7 15h4l3-6 4 10 3-6h4M16 24v4M9 28h14"/></svg>PC Control<button id="add">＋ Добавить ПК</button></header>
 <div id="note" role="alert"></div>
+<details style="margin-bottom:20px">
+<summary>Экран и управление ПК · настройка RustDesk</summary>
+<p>Для просмотра экрана и управления установи RustDesk на домашний ПК и телефон. Оба устройства должны быть подключены к интернету.</p>
+<ol><li>Скачай приложение с официального сайта на ПК и телефон.</li><li>Запусти RustDesk на ПК и найди его ID.</li><li>На телефоне введи этот ID и подтверди подключение на ПК.</li><li>Проверь изображение и управление. Для подключения без человека дома настрой постоянный пароль в параметрах безопасности RustDesk и автоматический запуск приложения.</li></ol>
+<p>Сохрани пароль в менеджере паролей. Для первого теста оставь ПК включённым, со входом в Windows и отключённым переходом в сон.</p>
+<p><a href="https://rustdesk.com/" target="_blank" rel="noopener noreferrer" style="color:#b4afff">Скачать RustDesk с официального сайта</a></p>
+<p>Сеанс рабочего стола открывается в RustDesk. PC Control обслуживает чат LM Studio.</p>
+</details>
 <section id="empty" hidden><h2>Подключи свой компьютер</h2><p>Бот пришлёт приложение для Windows и одноразовый код. Открой приложение на ПК и подтверди подключение.</p><button id="first">Получить приложение</button></section>
 <main hidden id="panel"><label for="pc">КОМПЬЮТЕР</label><div class="row"><select id="pc"></select><small id="live"></small></div>
 <p id="stats"></p><button id="lm" hidden>Запустить сервер LM Studio</button>
